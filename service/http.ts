@@ -1,4 +1,10 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { ClaimStoreError } from '../claiming/store.js';
+import {
+  MAX_CLAIM_REQUEST_BYTES,
+  parseAckRequest,
+  parseClaimRequest,
+} from '../claiming/protocol.js';
 import { DepotError, MAX_RECEIPTS, MAX_UPLOAD_BYTES } from '../depot/receipts.js';
 import { Intake, IntakeError, MAX_OUTCOMES } from '../receiving/intake.js';
 import {
@@ -102,6 +108,34 @@ async function readTape(request: IncomingMessage): Promise<Buffer> {
   return body.subarray(0, size);
 }
 
+async function readJson(request: IncomingMessage): Promise<unknown> {
+  const type = request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase();
+  if (type !== 'application/json' || request.headers['content-encoding'] !== undefined) {
+    throw new IntakeError('unsupported-media-type', 415);
+  }
+  const length = request.headers['content-length'];
+  if (length !== undefined && Number(length) > MAX_CLAIM_REQUEST_BYTES) {
+    throw new IntakeError('byte-budget', 413, { maximum: MAX_CLAIM_REQUEST_BYTES });
+  }
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of request.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_CLAIM_REQUEST_BYTES) {
+      throw new IntakeError('byte-budget', 413, { maximum: MAX_CLAIM_REQUEST_BYTES });
+    }
+    chunks.push(chunk);
+  }
+  if (!request.complete) {
+    throw new IntakeError('incomplete-request', 400);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+  } catch {
+    throw new IntakeError('invalid-json', 400);
+  }
+}
+
 async function route(intake: Intake, request: IncomingMessage, response: ServerResponse): Promise<void> {
   const target = request.url ?? '';
   if (!target.startsWith('/') || target.startsWith('//') || target.includes('#') ||
@@ -181,6 +215,36 @@ async function route(intake: Intake, request: IncomingMessage, response: ServerR
     });
     return;
   }
+  if (resource === 'claims' && parts.length === 1) {
+    allowed(request, response, 'POST');
+    queries(url, []);
+    const record = await intake.createClaim(parseClaimRequest(await readJson(request)));
+    json(response, 201, record);
+    return;
+  }
+  if (resource === 'claims' && first && parts.length === 2) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, await intake.claim(first));
+    return;
+  }
+  if (resource === 'claims' && first && second === 'window' && parts.length === 3) {
+    allowed(request, response, 'GET');
+    const query = queries(url, ['cursor']);
+    const cursorValues = query.getAll('cursor');
+    if (cursorValues.length > 1) {
+      throw new IntakeError('invalid-parameter', 400, { name: 'cursor' });
+    }
+    json(response, 200, await intake.claimWindow(first, cursorValues[0] ?? null));
+    return;
+  }
+  if (resource === 'claims' && first && second === 'acknowledgements' && parts.length === 3) {
+    allowed(request, response, 'POST');
+    queries(url, []);
+    const body = parseAckRequest(await readJson(request));
+    json(response, 201, await intake.acknowledge(first, body));
+    return;
+  }
   throw new IntakeError('route-not-found', 404);
 }
 
@@ -201,12 +265,20 @@ function fail(request: IncomingMessage, response: ServerResponse, error: unknown
     json(response, error.status, { error: error.code, details: error.details });
     return;
   }
+  if (error && typeof error === 'object' && 'status' in error &&
+      typeof (error as { status?: unknown }).status === 'number') {
+    const claimError = error as { status: number; code: string; details?: unknown };
+    json(response, claimError.status, { error: claimError.code, details: claimError.details });
+    return;
+  }
   if (error instanceof RecordError) {
     json(response, 400, { error: error.code });
     return;
   }
   report(error);
-  const code = error instanceof DepotError ? error.code : 'storage-failure';
+  const code = error instanceof DepotError || error instanceof ClaimStoreError
+    ? error.code
+    : 'storage-failure';
   json(response, code === 'capacity' ? 507 : 503, { error: code });
 }
 

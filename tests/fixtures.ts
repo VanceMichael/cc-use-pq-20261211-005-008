@@ -33,3 +33,25 @@ export function scan(tape: Buffer, chunk = tape.length || 1): FrameOutcome[] {
   }
   return events;
 }
+
+export function makeBigLot(lot: string, station: string, count: number, precise = false) {
+  const open: OpenRecord = { station, lot, kind: 'open', seq: 0, plan: 'fresh', expected: count };
+  const samples: SampleRecord[] = Array.from({ length: count }, (_unused, index) => ({
+    station,
+    lot,
+    kind: 'sample',
+    seq: index + 1,
+    massMg: precise && index % 3 === 0 ? 90_000 + (index % 7) : 90_000,
+    sugarMilli: 12_000,
+    color: 3,
+  }));
+  const seal: SealRecord = {
+    station,
+    lot,
+    kind: 'seal',
+    seq: count + 1,
+    count,
+    digest: sealDigest(open, samples),
+  };
+  return { open, samples, seal, records: [open, ...samples, seal] };
+}
